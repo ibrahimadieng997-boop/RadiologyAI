@@ -95,8 +95,11 @@ hr {border-color:#dce7f5;}
 
 # --------------------------- DATABASE ---------------------------
 def db():
-    con = sqlite3.connect(DB_PATH, check_same_thread=False)
+    # timeout + busy_timeout réduisent les erreurs "database is locked".
+    con = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout = 30000")
+    con.execute("PRAGMA foreign_keys = ON")
     return con
 
 def hash_password(password: str, salt: Optional[bytes] = None) -> str:
@@ -113,33 +116,64 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 def init_db():
+    """Crée les tables et ajoute les comptes initiaux sans doublons.
+
+    INSERT OR IGNORE respecte la contrainte UNIQUE sur users.username.
+    La fonction peut donc être rappelée à chaque redémarrage Streamlit.
+    """
     with db() as con:
+        con.execute("PRAGMA journal_mode = WAL")
+
         con.execute("""CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
-            full_name TEXT NOT NULL, role TEXT NOT NULL, password_hash TEXT NOT NULL,
-            active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)""")
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )""")
+
         con.execute("""CREATE TABLE IF NOT EXISTS exams(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, patient_code TEXT NOT NULL,
-            patient_age INTEGER, patient_sex TEXT, image_name TEXT,
-            image_blob BLOB, ai_result TEXT, probability REAL,
-            status TEXT NOT NULL, doctor_comment TEXT, corrected_result TEXT,
-            created_by INTEGER NOT NULL, validated_by INTEGER,
-            created_at TEXT NOT NULL, validated_at TEXT)""")
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_code TEXT NOT NULL,
+            patient_age INTEGER,
+            patient_sex TEXT,
+            image_name TEXT,
+            image_blob BLOB,
+            ai_result TEXT,
+            probability REAL,
+            status TEXT NOT NULL,
+            doctor_comment TEXT,
+            corrected_result TEXT,
+            created_by INTEGER NOT NULL,
+            validated_by INTEGER,
+            created_at TEXT NOT NULL,
+            validated_at TEXT
+        )""")
+
         con.execute("""CREATE TABLE IF NOT EXISTS audit(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT,
-            action TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL)""")
-        count = con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
-        if count == 0:
-            seeds = [
-                ("admin", "Administrateur RADIOLOGYAI", "Administrateur", "Admin@2026"),
-                ("medecin", "Dr. Radiologue Démonstration", "Radiologue / Médecin", "Medecin@2026"),
-                ("operateur", "Opérateur Démonstration", "Opérateur", "Operateur@2026"),
-            ]
-            for username, fullname, role, password in seeds:
-                con.execute(
-                    "INSERT INTO users(username,full_name,role,password_hash,active,created_at) VALUES(?,?,?,?,1,?)",
-                    (username, fullname, role, hash_password(password), datetime.now().isoformat(timespec="seconds"))
-                )
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT,
+            action TEXT NOT NULL,
+            details TEXT,
+            created_at TEXT NOT NULL
+        )""")
+
+        seed_users = [
+            ("admin", "Administrateur RADIOLOGYAI", "Administrateur", "Admin@2026"),
+            ("medecin", "Dr. Radiologue Démonstration", "Radiologue / Médecin", "Medecin@2026"),
+            ("operateur", "Opérateur Démonstration", "Opérateur", "Operateur@2026"),
+        ]
+
+        now = datetime.now().isoformat(timespec="seconds")
+        for username, fullname, role, password in seed_users:
+            con.execute(
+                """INSERT OR IGNORE INTO users
+                   (username, full_name, role, password_hash, active, created_at)
+                   VALUES (?, ?, ?, ?, 1, ?)""",
+                (username, fullname, role, hash_password(password), now),
+            )
 
 def audit(action: str, details: str = ""):
     user = st.session_state.get("user", {})
