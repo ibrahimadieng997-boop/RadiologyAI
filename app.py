@@ -55,6 +55,28 @@ st.markdown("""
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap');
 html, body, [class*="css"] {font-family:'DM Sans',sans-serif;}
 .stApp {background:linear-gradient(135deg,#f4f8ff 0%,#f8fbff 55%,#eef7ff 100%);}
+
+/* CORRECTION GLOBALE DE L'EN-TETE STREAMLIT
+   Supprime la barre supérieure qui crée un espace vide et évite
+   que le premier titre soit masqué sous l'en-tête. */
+header[data-testid="stHeader"] {
+    height: 0 !important;
+    min-height: 0 !important;
+    background: transparent !important;
+    visibility: hidden !important;
+}
+div[data-testid="stToolbar"] {
+    visibility: hidden !important;
+    height: 0 !important;
+}
+#MainMenu, footer {visibility: hidden !important;}
+[data-testid="stAppViewBlockContainer"],
+section.main > div.block-container,
+.block-container {
+    padding-top: 1.4rem !important;
+    padding-bottom: 2.5rem !important;
+    margin-top: 0 !important;
+}
 [data-testid="stSidebar"] {background:linear-gradient(180deg,#071b45 0%,#092c64 70%,#061b43 100%);}
 [data-testid="stSidebar"] * {color:#f5f8ff !important;}
 [data-testid="stSidebar"] .stButton button {
@@ -62,7 +84,7 @@ html, body, [class*="css"] {font-family:'DM Sans',sans-serif;}
   border-radius:12px; text-align:left; font-weight:600; min-height:42px;
 }
 [data-testid="stSidebar"] .stButton button:hover {background:#0878f9;border-color:#0878f9;}
-.block-container {padding-top:1.2rem;padding-bottom:2.5rem;max-width:1600px;}
+.block-container {padding-top:1.4rem !important;padding-bottom:2.5rem;max-width:1600px;}
 h1,h2,h3 {color:#10234b !important; letter-spacing:-.5px;}
 .hero {
   border-radius:24px; padding:26px 30px; color:#10234b;
