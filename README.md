@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # RADIOLOGYAI — Application Streamlit
 
 ## 1. Contenu
@@ -42,3 +43,7 @@ Changez les mots de passe avant toute utilisation réelle. Les comptes sont cré
 
 ## Avertissement
 Prototype pédagogique. Ne pas utiliser avec des données de santé réelles ou pour prendre une décision clinique sans audit de sécurité, validation clinique, conformité réglementaire, contrôle d'accès serveur, chiffrement, sauvegardes et supervision médicale.
+=======
+# RadiologyAI
+Plateforme intelligente de radiologie basée sur le Deep Learning (VGG16), avec analyse des radiographies pulmonaires, validation médicale et gestion sécurisée des utilisateurs.
+>>>>>>> 924eaf7d434f0c661c81703661b80d2303bd397e
