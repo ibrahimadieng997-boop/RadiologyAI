@@ -25,7 +25,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageOps, ImageFilter
 
 # --------------------------- CONFIGURATION ---------------------------
 APP_DIR = Path(__file__).parent
@@ -313,6 +313,174 @@ def predict_xray(pil_image):
     except Exception as exc:
         return None, None, f"Erreur lors de l'analyse du modèle : {exc}"
 
+def prepare_vgg_input(pil_image):
+    """Prépare exactement une image 224x224 pour le prétraitement VGG16."""
+    from tensorflow.keras.applications.vgg16 import preprocess_input
+    image = ImageOps.fit(pil_image.convert("RGB"), (224, 224))
+    array = np.asarray(image, dtype=np.float32)[None, ...]
+    return preprocess_input(array), image
+
+
+def lung_region_mask(height: int, width: int) -> np.ndarray:
+    """Masque thoracique bilatéral APPROXIMATIF, destiné à réduire les activations hors poumons.
+
+    Ce masque elliptique n'est pas une segmentation anatomique validée. Pour une
+    localisation clinique précise, remplacer par un U-Net pulmonaire validé.
+    """
+    yy, xx = np.mgrid[0:height, 0:width]
+    x = (xx + 0.5) / width
+    y = (yy + 0.5) / height
+    left = ((x - 0.36) / 0.19) ** 2 + ((y - 0.57) / 0.31) ** 2 <= 1
+    right = ((x - 0.64) / 0.19) ** 2 + ((y - 0.57) / 0.31) ** 2 <= 1
+    mask = (left | right).astype(np.uint8) * 255
+    # Adoucit le bord du masque pour éviter une découpe visuelle brutale.
+    mask_img = Image.fromarray(mask).filter(ImageFilter.GaussianBlur(radius=max(2, width * 0.012)))
+    return np.asarray(mask_img, dtype=np.float32) / 255.0
+
+
+@st.cache_resource(show_spinner="Préparation de Grad-CAM...")
+def load_grad_model(model_path: str):
+    """Construit Grad-CAM à partir du VGG16 imbriqué et de sa tête de classification."""
+    import tensorflow as tf
+    from tensorflow.keras import Model, Input
+    trained_model = load_model(model_path)
+    try:
+        vgg_base = trained_model.get_layer("vgg16")
+    except ValueError:
+        candidates = [layer for layer in trained_model.layers if isinstance(layer, tf.keras.Model)]
+        if not candidates:
+            raise ValueError("Base VGG16 imbriquée introuvable dans le modèle.")
+        vgg_base = candidates[0]
+    last_conv = vgg_base.get_layer("block5_conv3")
+    base_position = trained_model.layers.index(vgg_base)
+    head_input = Input(shape=tuple(vgg_base.output.shape[1:]))
+    x = head_input
+    for layer in trained_model.layers[base_position + 1:]:
+        x = layer(x, training=False)
+    head_model = Model(head_input, x, name="radiologyai_classification_head")
+    grad_model = Model(
+        inputs=vgg_base.input,
+        outputs=[last_conv.output, head_model(vgg_base.output)],
+        name="radiologyai_gradcam"
+    )
+    return grad_model
+
+
+def create_lung_gradcam(pil_image, target_class="PNEUMONIA"):
+    """Retourne l'overlay Grad-CAM rouge/jaune/bleu limité à une ROI pulmonaire approximative."""
+    import tensorflow as tf
+    model_path = find_model()
+    if model_path is None:
+        raise FileNotFoundError("Modèle VGG16 introuvable.")
+    grad_model = load_grad_model(str(model_path))
+    input_array, resized_image = prepare_vgg_input(pil_image)
+    with tf.GradientTape() as tape:
+        conv_outputs, predictions = grad_model(input_array, training=False)
+        if int(predictions.shape[-1]) == 1:
+            pneumonia_score = predictions[:, 0]
+            score = pneumonia_score if target_class == "PNEUMONIA" else 1.0 - pneumonia_score
+        elif int(predictions.shape[-1]) == 2:
+            class_index = 1 if target_class == "PNEUMONIA" else 0
+            score = predictions[:, class_index]
+            pneumonia_score = predictions[:, 1]
+        else:
+            raise ValueError("Le modèle doit produire une sortie sigmoid ou deux sorties softmax.")
+    gradients = tape.gradient(score, conv_outputs)
+    if gradients is None:
+        raise ValueError("Gradients indisponibles pour cette architecture.")
+    weights = tf.reduce_mean(gradients, axis=(0, 1, 2))
+    heatmap = tf.reduce_sum(conv_outputs[0] * weights, axis=-1)
+    heatmap = tf.maximum(heatmap, 0)
+    heatmap = heatmap / (tf.reduce_max(heatmap) + tf.keras.backend.epsilon())
+    heatmap = np.asarray(heatmap, dtype=np.float32)
+
+    # Redimensionnement et application du masque thoracique.
+    heat_img = Image.fromarray(np.uint8(np.clip(heatmap, 0, 1) * 255)).resize((224, 224), Image.Resampling.BICUBIC)
+    heat = np.asarray(heat_img, dtype=np.float32) / 255.0
+    mask = lung_region_mask(224, 224)
+    heat = heat * mask
+    heat = np.clip(heat, 0, 1)
+
+    # Palette personnalisée : bleu (faible), jaune (intermédiaire), rouge foncé (fort).
+    stops = np.array([[15, 65, 180], [255, 210, 35], [145, 0, 18]], dtype=np.float32)
+    t = np.clip(heat, 0, 1)
+    low = t <= 0.5
+    colors = np.empty((224, 224, 3), dtype=np.float32)
+    a = (t[low] / 0.5)[..., None]
+    b = ((t[~low] - 0.5) / 0.5)[..., None]
+    colors[low] = stops[0] * (1 - a) + stops[1] * a
+    colors[~low] = stops[1] * (1 - b) + stops[2] * b
+
+    base = np.asarray(resized_image, dtype=np.float32)
+    # Ne colore que les activations significatives à l'intérieur des deux régions pulmonaires.
+    alpha = (np.clip((heat - 0.12) / 0.55, 0, 1) * mask * 0.68)[..., None]
+    overlay = np.clip(base * (1 - alpha) + colors * alpha, 0, 255).astype(np.uint8)
+    probability = float(np.asarray(predictions).reshape(-1)[-1]) if int(predictions.shape[-1]) == 1 else float(pneumonia_score[0].numpy())
+    return resized_image, Image.fromarray(overlay), probability
+
+
+def build_medical_pdf(exam_row):
+    """Génère un PDF avec la radiographie originale et la conclusion validée."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
+    from reportlab.lib.enums import TA_CENTER
+
+    if exam_row["status"] != "Validé" or not exam_row["corrected_result"]:
+        raise ValueError("Le rapport PDF est disponible uniquement après validation médicale.")
+
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
+                            topMargin=16*mm, bottomMargin=16*mm)
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("RADTitle", parent=styles["Title"], textColor=colors.HexColor("#12366B"), alignment=TA_CENTER, fontSize=19)
+    small = ParagraphStyle("Small", parent=styles["BodyText"], fontSize=8, leading=11, textColor=colors.HexColor("#52627A"))
+    story = [Paragraph("RADIOLOGYAI — RAPPORT D’EXAMEN RADIOLOGIQUE", title_style),
+             Paragraph("Hôpital régional de Thiès · Service de Radiologie", styles["Normal"]), Spacer(1, 8*mm)]
+
+    doctor_name = "Médecin habilité"
+    with db() as con:
+        if exam_row["validated_by"]:
+            row = con.execute("SELECT full_name FROM users WHERE id=?", (exam_row["validated_by"],)).fetchone()
+            if row:
+                doctor_name = row["full_name"]
+
+    data = [
+        ["Référence", f"RA-{exam_row['id']:04d}"],
+        ["Code patient", str(exam_row["patient_code"])],
+        ["Âge / Sexe", f"{exam_row['patient_age'] or 'Non renseigné'} / {exam_row['patient_sex'] or 'Non renseigné'}"],
+        ["Date de l'analyse", str(exam_row["created_at"])],
+        ["Résultat IA", str(exam_row["ai_result"])],
+        ["Confiance IA", f"{(exam_row['probability'] or 0)*100:.1f}%"],
+        ["Conclusion médicale validée", str(exam_row["corrected_result"])],
+        ["Médecin validateur", doctor_name],
+        ["Date de validation", str(exam_row["validated_at"] or "Non renseignée")],
+        ["Commentaire médical", str(exam_row["doctor_comment"] or "Aucun commentaire")],
+    ]
+    table = Table(data, colWidths=[53*mm, 115*mm])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (0,-1), colors.HexColor("#EAF2FF")),
+        ("TEXTCOLOR", (0,0), (0,-1), colors.HexColor("#12366B")),
+        ("GRID", (0,0), (-1,-1), 0.4, colors.HexColor("#D5E1F0")),
+        ("VALIGN", (0,0), (-1,-1), "TOP"),
+        ("LEFTPADDING", (0,0), (-1,-1), 7), ("RIGHTPADDING", (0,0), (-1,-1), 7),
+        ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+    ]))
+    story += [table, Spacer(1, 7*mm), Paragraph("Radiographie thoracique associée à l’examen", styles["Heading2"])]
+    original = image_from_blob(exam_row["image_blob"])
+    if original:
+        image_buffer = io.BytesIO()
+        original.save(image_buffer, format="PNG")
+        image_buffer.seek(0)
+        story.append(RLImage(image_buffer, width=105*mm, height=75*mm, kind="proportional"))
+    story += [Spacer(1, 5*mm), Paragraph("Document généré par RADIOLOGYAI. La conclusion ci-dessus correspond à la validation enregistrée par le médecin. Ce document ne remplace pas le dossier médical officiel ni la signature réglementaire requise.", small)]
+    doc.build(story)
+    output.seek(0)
+    return output.getvalue()
+
+
 def create_exam(patient_code, age, sex, filename, blob, result, probability):
     with db() as con:
         con.execute("""INSERT INTO exams(patient_code,patient_age,patient_sex,image_name,image_blob,
@@ -464,7 +632,15 @@ elif page == "Validation médicale":
             col1, col2 = st.columns([1,1.2])
             with col1:
                 im = image_from_blob(r["image_blob"])
-                if im: st.image(im, use_container_width=True)
+                if im:
+                    st.image(im, caption="Radiographie originale", use_container_width=True)
+                    if r["ai_result"] == "PNEUMONIA":
+                        try:
+                            original_cam, overlay_cam, cam_probability = create_lung_gradcam(im, "PNEUMONIA")
+                            st.image(overlay_cam, caption="Grad-CAM — zones d'attention proposées dans la région pulmonaire", use_container_width=True)
+                            st.caption("Bleu : activation faible · Jaune : intermédiaire · Rouge foncé : activation forte. Le masque pulmonaire utilisé ici est approximatif.")
+                        except Exception as cam_error:
+                            st.warning(f"Grad-CAM indisponible : {cam_error}")
             with col2:
                 st.write(f"**Résultat IA :** {r['ai_result']}")
                 st.write(f"**Confiance IA :** {(r['probability'] or 0)*100:.1f}%")
@@ -540,18 +716,20 @@ elif page == "Dossiers & rapports":
             st.write(f"**Conclusion médicale :** {r['corrected_result'] or 'Non renseignée'}")
             st.write(f"**Statut :** {r['status']}")
             st.write(f"**Commentaire :** {r['doctor_comment'] or 'Aucun'}")
-            report = f"""RAPPORT RADIOLOGYAI
-Examen : RA-{r['id']:04d}
-Patient : {r['patient_code']}
-Date : {r['created_at']}
-Résultat IA : {r['ai_result']}
-Confiance IA : {(r['probability'] or 0)*100:.1f}%
-Conclusion médicale : {r['corrected_result'] or 'Non renseignée'}
-Statut : {r['status']}
-Commentaire : {r['doctor_comment'] or 'Aucun'}
-Note : document de démonstration, à vérifier et signer par un professionnel habilité.
-"""
-            st.download_button("Télécharger le rapport TXT", report, file_name=f"rapport_RA_{r['id']}.txt")
+            if r["status"] == "Validé":
+                try:
+                    pdf_bytes = build_medical_pdf(r)
+                    st.download_button(
+                        "📄 Télécharger le rapport médical PDF",
+                        data=pdf_bytes,
+                        file_name=f"RADIOLOGYAI_Rapport_RA_{r['id']:04d}.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                    )
+                except Exception as pdf_error:
+                    st.error(f"Impossible de générer le PDF : {pdf_error}")
+            else:
+                st.info("Le rapport PDF sera disponible après validation par le médecin.")
     else:
         st.info("Aucun dossier disponible.")
 
